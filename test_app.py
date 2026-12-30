@@ -66,3 +66,29 @@ def test_missing_rate_is_an_error_not_a_wrong_total(monkeypatch):
     monkeypatch.setattr(data, "_fetch_chart", lambda t: None)
     with pytest.raises(data.DataError):
         data.fetch_fx(["USD", "EUR"])
+
+
+def test_dividends_follow_the_ex_date():
+    day = dt.date
+    paid = {"ASML.AS": {"currency": "EUR", "paid": [(day(2026, 10, 22), 9.0), (day(2026, 10, 26), 1.88)]},
+            "ANT": {"currency": "EUR", "paid": [(day(2026, 12, 1), 5.0)]}}
+    d = portfelis.dividends(lots(), paid)  # pirkta ex-dieną – nepriklauso; kita valiuta – neskaičiuojama
+    assert d.VP.tolist() == ["ASML.AS"] and d.Gauta[0] == pytest.approx(1.88 * 0.85)
+    sold = lambda date: portfelis.dividends(portfelis.sell(lots(), 0, 1, 1500, date), paid)
+    assert sold("2026-10-23").empty and len(sold("2026-10-26")) == 1
+
+
+def test_dividends_of_two_purchases_are_added_up():
+    two = portfelis.clean(pd.concat([lots().iloc[[0]], lots().iloc[[0]].assign(Kiekis=3)]))
+    d = portfelis.dividends(two, {"ASML.AS": {"currency": "EUR", "paid": [(dt.date(2026, 10, 26), 1.0)]}})
+    assert len(d) == 1 and d.Kiekis[0] == 4 and d.Gauta[0] == pytest.approx(3.4)
+
+
+def test_old_saved_portfolio_gets_the_default_tax():
+    assert lots()["Div. mokestis %"].tolist() == [15, 15]
+
+
+def test_parse_dividends_in_pence():
+    d = data.parse_dividends({"meta": {"currency": "GBp", "exchangeTimezoneName": "Europe/London"}, "events": {"dividends": {"x": {"date": ts(22), "amount": 50}}}})
+    assert d == {"currency": "GBP", "paid": [(dt.date(2026, 12, 22), 0.5)]}
+    assert data.parse_dividends({"meta": {}}) == {"currency": "", "paid": []}

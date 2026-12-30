@@ -15,9 +15,11 @@ import data
 
 # Vienas įrašas – vienas pirkimas. Tuščia pardavimo data reiškia, kad akcija dar turima.
 COLUMNS = ["Įsigijimo data", "VP", "Valiuta", "Kiekis", "Pirkimo kaina", "Komisas", "Biržos kom.",
-           "Realizavimo data", "Pardavimo kaina", "Pardavimo komisas", "Pardavimo biržos kom."]
+           "Realizavimo data", "Pardavimo kaina", "Pardavimo komisas", "Pardavimo biržos kom.", "Div. mokestis %"]
 FEES = ["Komisas", "Biržos kom.", "Pardavimo komisas", "Pardavimo biržos kom."]
-NUMBERS = ["Kiekis", "Pirkimo kaina", "Pardavimo kaina", *FEES]
+TAX = "Div. mokestis %"
+DEFAULT_TAX = 15.0  # JAV ir Nyderlandų įprastas tarifas pagal sutartis su Lietuva; keičiamas kiekvienam įrašui
+NUMBERS = ["Kiekis", "Pirkimo kaina", "Pardavimo kaina", *FEES, TAX]
 DATES = ["Įsigijimo data", "Realizavimo data"]
 REFRESH = "5m"
 
@@ -44,6 +46,9 @@ def clean(frame: pd.DataFrame) -> pd.DataFrame:
         if (given & out[c].isna()).any():
             raise ValueError(f"Stulpelyje „{c}“ yra ne skaičius.")
     out[FEES] = out[FEES].fillna(0.0)
+    out[TAX] = out[TAX].fillna(DEFAULT_TAX)
+    if not out[TAX].between(0, 100).all():
+        raise ValueError("Dividendų mokestis turi būti nuo 0 iki 100 %.")
     for c in ("VP", "Valiuta"):
         out[c] = out[c].fillna("").astype(str).str.strip().str.upper()
     if ((out.VP == "") | (out.Valiuta == "") | out["Įsigijimo data"].isna()).any():
@@ -119,6 +124,30 @@ def totals(table: pd.DataFrame, rates: dict[str, float]) -> dict:
             "realized": total("Pelnas", sold), "sold": int(table.sold.sum()), "skipped": int((~known).sum())}
 
 
+def dividends(lots: pd.DataFrame, paid: dict[str, dict]) -> pd.DataFrame:
+    """Išmokos, į kurias turėta teisė: pirkta prieš ex-dieną ir tą dieną rinkai atsidarant dar neparduota."""
+    rows = []
+    for lot in lots.to_dict("records"):
+        found = paid.get(lot["VP"])
+        if not found or found["currency"] != lot["Valiuta"]:
+            continue
+        bought, sold = lot["Įsigijimo data"].date(), lot["Realizavimo data"]
+        for day, amount in found["paid"]:
+            if bought < day and (pd.isna(sold) or day <= sold.date()):
+                gross = lot["Kiekis"] * amount
+                tax = gross * lot[TAX] / 100
+                rows.append([pd.Timestamp(day), lot["VP"], lot["Valiuta"], lot["Kiekis"], amount, gross, tax, gross - tax])
+    out = pd.DataFrame(rows, columns=["Ex-diena", "VP", "Valiuta", "Kiekis", "Vienai akcijai", "Prieš mokesčius", "Mokestis", "Gauta"])
+    # Kelis kartus pirkta ta pati akcija rodoma viena eilute.
+    out = out.groupby(["Ex-diena", "VP", "Valiuta", "Vienai akcijai"], as_index=False)[["Kiekis", "Prieš mokesčius", "Mokestis", "Gauta"]].sum()
+    return out.sort_values(["Ex-diena", "VP"], ascending=[False, True], ignore_index=True)
+
+
+def in_eur(amounts: pd.Series, currencies: pd.Series, rates: dict[str, float]) -> pd.Series:
+    rate = currencies.map(lambda c: 1.0 if c == "EUR" else rates["EUR"] / rates[c] if c in rates and "EUR" in rates else None)
+    return amounts * rate.astype(float)
+
+
 # Naršyklės atmintis. Įrašoma tik po pakeitimo (naujas „stamp“), o atidarius puslapį – perskaitoma.
 _browser = st.components.v2.component("portfelio_atmintis", js="""
 export default function({ data, setStateValue }) {
@@ -150,6 +179,41 @@ def _save(lots: pd.DataFrame, message: str) -> None:
 @st.cache_data(ttl=240, show_spinner="Kraunamos portfelio kainos…")
 def _quotes(tickers: tuple[str, ...]) -> tuple[dict[str, dict], dt.datetime]:
     return data.fetch_quotes(list(tickers)), dt.datetime.now(data.VILNIUS)
+
+
+# Dividendai skelbiami retai, todėl pakanka juos tikrinti kas 6 val.
+@st.cache_data(ttl=21600, show_spinner="Kraunami dividendai…")
+def _paid(since: tuple[tuple[str, dt.date], ...]) -> dict[str, dict]:
+    found = data.fetch_dividends(dict(since))
+    if len(found) < len(since):
+        raise _Partial(found)  # klaida į podėlį nepatenka, todėl kitą kartą bus bandoma iš naujo
+    return found
+
+
+class _Partial(Exception):
+    pass
+
+
+def _dividend_section(received: pd.DataFrame, rates: dict[str, float], missing: list[str]) -> None:
+    st.subheader("Dividendai")
+    if missing:
+        st.warning(f"Dividendų duomenų gauti nepavyko: {', '.join(missing)}. Puslapis bandys pats.")
+    if received.empty:
+        if not missing:
+            st.write("Nuo pirkimo dienos dividendų dar nebuvo.")
+        return
+    eur = in_eur(received.Gauta, received.Valiuta, rates)
+    if eur.notna().all():
+        years = eur.groupby(received["Ex-diena"].dt.year).sum().sort_index(ascending=False)
+        st.markdown("Gauta po mokesčių: " + " · ".join(f"{y} m. **{_number(v)} €**" for y, v in years.items()))
+    view = received[["Ex-diena", "VP", "Valiuta", "Kiekis", "Vienai akcijai", "Prieš mokesčius", "Mokestis", "Gauta"]].copy()
+    view["Ex-diena"] = view["Ex-diena"].dt.strftime("%Y-%m-%d")
+    whole = lambda v: f"{v:g}".replace(".", ",")
+    st.dataframe(view.style.format(_number, subset=["Prieš mokesčius", "Mokestis", "Gauta"]).format(whole, subset=["Kiekis", "Vienai akcijai"])
+                 .map(_tint, subset=["Gauta"]), hide_index=True, width="stretch")
+    st.caption("Apskaičiuota pagal Yahoo Finance skelbiamas išmokas ir turėtą kiekį. Ex-diena – diena, nuo kurios nusipirkus akciją tos išmokos nebegaunama; "
+               "pinigai sąskaitą paprastai pasiekia po kelių dienų ar savaičių. Mokestis – apytikslis (įprastai 15 %). "
+               "Jei brokeris nuskaitė kitaip, pakeiskite „Div. mokestis %“ skiltyje „Taisyti arba ištrinti“.")
 
 
 def _number(value: float, sign: bool = False) -> str:
@@ -201,14 +265,16 @@ def _add_form(search) -> None:
         return
     st.caption(f"Dabartinė kaina {_number(quote['price'])} {quote['currency']}. Jei pirkote kita valiuta, pasirinkite kitą biržą.")
     with st.form(f"pf_add {ticker}", clear_on_submit=True, border=False):
-        a, b, c, d, e = st.columns(5)
+        a, b, c, d, e, f = st.columns(6)
         date = a.date_input("Įsigijimo data", value="today", max_value="today", format="YYYY-MM-DD")
         quantity = b.number_input("Kiekis", min_value=0.0, value=1.0, step=1.0, format="%g")
         price = c.number_input(f"Pirkimo kaina, {quote['currency']}", min_value=0.0, value=None, format="%.4f")
         fee = d.number_input("Komisas", min_value=0.0, value=0.0, format="%.2f")
         exchange_fee = e.number_input("Biržos kom.", min_value=0.0, value=0.0, format="%.2f")
+        tax = f.number_input("Div. mokestis %", min_value=0.0, max_value=100.0, value=DEFAULT_TAX, format="%g",
+                             help="Kiek procentų nuo dividendų išskaičiuojama. JAV ir Nyderlandų akcijoms įprastai 15.")
         if st.form_submit_button("Pridėti į portfelį", type="primary"):
-            new = pd.DataFrame([[date, ticker, quote["currency"], quantity, price, fee, exchange_fee]], columns=COLUMNS[:7])
+            new = pd.DataFrame([[date, ticker, quote["currency"], quantity, price, fee, exchange_fee, tax]], columns=[*COLUMNS[:7], TAX])
             lots = st.session_state.pf_lots
             try:
                 merged = clean(pd.concat([lots, new], ignore_index=True) if len(lots) else new)
@@ -313,13 +379,21 @@ def show(search, get_rates) -> None:
         except data.DataError:
             rates = {}
         sums = totals(table, rates)
-        columns = st.columns(4)
+        since = tuple((t, d.date()) for t, d in lots.groupby("VP")["Įsigijimo data"].min().items())
+        try:
+            paid = _paid(since)
+        except _Partial as partial:
+            paid = partial.args[0]
+        received = dividends(lots, paid)
+        received_eur = in_eur(received.Gauta, received.Valiuta, rates)
+        columns = st.columns(5)
         columns[0].metric("Investuota (savikaina)", f"{_number(sums['cost'])} €")
         columns[1].metric("Dabartinė vertė", f"{_number(sums['value'])} €")
         columns[2].metric("Menamas pelnas", f"{_number(sums['profit'], True)} €",
                           f"{_number(sums['profit'] / sums['cost'] * 100, True)} %" if sums["cost"] else None)
         columns[3].metric("Realizuotas pelnas", f"{_number(sums['realized'], True)} €" if sums["sold"] else "–")
-        st.caption("Bendros sumos perskaičiuotos eurais šios dienos kursu, todėl valiutos kurso pokytis nuo pirkimo dienos neįskaičiuotas. Pelnas – prieš mokesčius ir be dividendų.")
+        columns[4].metric("Dividendai po mokesčių", f"{_number(received_eur.sum(), True)} €" if len(received) and received_eur.notna().all() else "–")
+        st.caption("Bendros sumos perskaičiuotos eurais šios dienos kursu, todėl valiutos kurso pokytis nuo pirkimo dienos neįskaičiuotas. Pelnas – prieš mokesčius, dividendai į jį neįskaičiuoti ir rodomi atskirai.")
         if sums["skipped"]:
             st.warning(f"Į bendras sumas neįtraukta įrašų: {sums['skipped']}, nes trūksta kainos arba valiutos kurso.")
         for ticker in held:
@@ -342,6 +416,7 @@ def show(search, get_rates) -> None:
         if table.sold.any():
             st.subheader("Parduotos akcijos")
             _table(table[table.sold], sold=True)
+        _dividend_section(received, rates, [t for t, _ in since if t not in paid])
 
     with st.expander("Pridėti akciją", expanded=lots.empty, icon=":material/add:"):
         _add_form(search)
